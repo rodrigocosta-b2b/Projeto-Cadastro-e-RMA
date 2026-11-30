@@ -243,12 +243,14 @@ const TPL_KEY = "gocase_forn_templates_v1";
 const ACERVO_KEY = "gocase_forn_acervo_v1";
 const CONFIG_KEY = "gocase_forn_config_v1";
 // Configurações gerais (Configurações → Regras de negócio). slaDias: prazo das NOVAS solicitações.
-// avisosSlack: o que vira mensagem direta no Slack para o solicitante (enviada pelo servidor).
-const CONFIG_PADRAO = { slaDias: 7, avisosSlack: { status: true, documentos: true, chat: false } };
+// avisosSlack: o que vai para o canal do Slack (canalSlack), sempre marcando o solicitante.
+// A abertura é a mensagem principal do chamado; os demais avisos respondem na conversa dela.
+const CONFIG_PADRAO = { slaDias: 7, avisosSlack: { abertura: true, status: true, documentos: true, chat: false }, canalSlack: "cadastro-fornecedor-b2b" };
 const AVISOS_SLACK = [
-  ["status", "Mudança de status", "Ex.: Submetido ao Jurídico, Concluída. Em Aguardando devolutiva vai junto o que ele precisa enviar."],
-  ["documentos", "Documento liberado", "Quando a equipe envia um documento para ele baixar."],
-  ["chat", "Mensagem da equipe no chat", "Cada resposta da equipe no chat do chamado."],
+  ["abertura", "Nova solicitação", "Mensagem principal do chamado no canal, com cliente, CNPJ, empresa gocase e prazo."],
+  ["status", "Mudança de etapa", "Resposta na conversa do chamado (ex.: Em análise → Submetido ao Jurídico). Em Aguardando devolutiva vai junto o que enviar."],
+  ["documentos", "Documento liberado", "Resposta na conversa quando a equipe envia um documento ao solicitante."],
+  ["chat", "Mensagem da equipe no chat", "Resposta na conversa a cada mensagem da equipe no chat do chamado."],
 ];
 // Acervo de documentos que o fornecedor pode pedir no cadastro. Gerenciado por
 // admins/gestores na aba "Acervo de documentos". Cada item tem `documento` (nome sem a
@@ -1981,13 +1983,13 @@ function Detalhe({ r, back, interno, openModal, currentUser, onSendMsg, onReopen
           <ChatPanel r={r} currentUser={currentUser} onSendMsg={onSendMsg} onReopenRequest={onReopenRequest} onEditar={(msg, t) => onEditMsg(r.id, msg.id, t)} onExcluir={(msg) => onDeleteMsg(r.id, msg.id)} />
           {interno && (r.avisos || []).length > 0 && (
             <Card className="p-4">
-              <h2 className="font-bold text-sm mb-2" style={{ color: C.text }}>Avisos ao solicitante no Slack</h2>
+              <h2 className="font-bold text-sm mb-2" style={{ color: C.text }}>Avisos no Slack</h2>
               <ul className="space-y-1 text-xs">
                 {[...r.avisos].reverse().slice(0, 8).map((a, i) => (
                   <li key={i} className="flex gap-2" style={{ color: a.erro ? C.danger : C.muted }}>
                     <span>{new Date(a.ts).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</span>
-                    <span>{{ status: "Mudança de status", documento: "Documento liberado", chat: "Mensagem no chat" }[a.tipo] || a.tipo}</span>
-                    <span>{a.erro ? `— não enviado: ${a.erro}` : `— enviado para ${a.para}`}</span>
+                    <span>{{ abertura: "Nova solicitação", status: "Mudança de etapa", documento: "Documento liberado", chat: "Mensagem no chat" }[a.tipo] || a.tipo}</span>
+                    <span>{a.erro ? `— não enviado: ${a.erro}` : `— no canal, marcando ${a.para}${a.obs ? ` (${a.obs})` : ""}`}</span>
                   </li>
                 ))}
               </ul>
@@ -3344,13 +3346,18 @@ function Config({ toast, templates, onSaveTemplates, config, onSaveConfig, podeE
   const alterouSla = slaOk && slaNum !== config?.slaDias;
   const [avisos, setAvisos] = useState({ ...CONFIG_PADRAO.avisosSlack, ...(config?.avisosSlack || {}) });
   useEffect(() => { setAvisos({ ...CONFIG_PADRAO.avisosSlack, ...(config?.avisosSlack || {}) }); }, [JSON.stringify(config?.avisosSlack || {})]);
-  const alterouAvisos = JSON.stringify(avisos) !== JSON.stringify({ ...CONFIG_PADRAO.avisosSlack, ...(config?.avisosSlack || {}) });
+  const [canal, setCanal] = useState(config?.canalSlack || CONFIG_PADRAO.canalSlack);
+  useEffect(() => { setCanal(config?.canalSlack || CONFIG_PADRAO.canalSlack); }, [config?.canalSlack]);
+  const canalOk = /^#?[a-z0-9._-]{1,80}$/.test(canal.trim()) || /^[CG][A-Z0-9]{6,}$/.test(canal.trim());
+  const alterouAvisos = JSON.stringify(avisos) !== JSON.stringify({ ...CONFIG_PADRAO.avisosSlack, ...(config?.avisosSlack || {}) })
+    || canal.trim() !== (config?.canalSlack || CONFIG_PADRAO.canalSlack);
   // Grava o SLA padrão (vale para as solicitações abertas a partir de agora) e os avisos do Slack.
   const salvarRegras = async () => {
     if (!podeEditarRegras || (!alterouSla && !alterouAvisos)) return true;
     setSalvando(true);
     const { slackConfigurado, ...resto } = config || {};
-    const ok = await onSaveConfig({ ...resto, slaDias: slaOk ? slaNum : config?.slaDias, avisosSlack: avisos });
+    if (!canalOk) { setSalvando(false); toast("Canal do Slack inválido: use o nome (ex.: cadastro-fornecedor-b2b) ou o id do canal."); return false; }
+    const ok = await onSaveConfig({ ...resto, slaDias: slaOk ? slaNum : config?.slaDias, avisosSlack: avisos, canalSlack: canal.trim() });
     setSalvando(false);
     if (!ok) toast("Não foi possível salvar as configurações. Tente novamente.");
     return ok;
@@ -3396,12 +3403,16 @@ function Config({ toast, templates, onSaveTemplates, config, onSaveConfig, podeE
       </Card>
 
       <Card className="p-5 mb-4">
-        <h2 className="font-bold mb-1" style={{ color: C.text }}>Avisos no Slack ao solicitante</h2>
+        <h2 className="font-bold mb-1" style={{ color: C.text }}>Avisos no Slack</h2>
         <p className="text-xs mb-3" style={{ color: config?.slackConfigurado ? C.muted : C.danger }}>
           {config?.slackConfigurado
-            ? "Mensagem direta no Slack para o e-mail do solicitante, enviada pelo servidor quando a equipe grava o chamado. Cada chamado mostra os avisos enviados."
+            ? "Cada chamado ganha uma mensagem no canal na abertura; as atualizações respondem na conversa dela, marcando o solicitante pelo e-mail informado na abertura. Cada chamado mostra os avisos enviados."
             : "O Slack ainda não está conectado (falta o token do app no GoDeploy). As escolhas abaixo valem assim que for conectado."}
         </p>
+        <label htmlFor="canal-slack" className="text-xs font-semibold" style={{ color: C.muted }}>Canal</label>
+        <input id="canal-slack" value={canal} disabled={!podeEditarRegras} onChange={e => setCanal(e.target.value)} placeholder="cadastro-fornecedor-b2b"
+          className="mt-1 mb-1 w-full rounded-xl border px-3 py-2 text-sm bg-white" style={{ borderColor: canalOk ? C.line : C.danger }} />
+        <p className="text-[11px] mb-3" style={{ color: C.muted }}>Nome do canal (sem #) ou o id dele. O app do Slack precisa estar no canal: digite /invite e o nome do app no canal.</p>
         {AVISOS_SLACK.map(([k, titulo, dica]) => (
           <label key={k} className="flex items-start justify-between gap-3 py-2 text-sm cursor-pointer" style={{ color: C.text }}>
             <span>{titulo}<span className="block text-xs" style={{ color: C.muted }}>{dica}</span></span>

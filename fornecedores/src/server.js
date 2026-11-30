@@ -12,7 +12,8 @@
  *     de equipe (ADMIN/GESTOR/COLABORADOR): login + senha → cookie HttpOnly
  *     `gcf_session` (também aceito como `Authorization: Bearer`).
  *
- * Avisos ao solicitante no Slack (mensagem direta) quando a equipe grava o chamado — ver
+ * Avisos no canal do Slack (#cadastro-fornecedor-b2b): mensagem principal na abertura e
+ * respostas na conversa a cada etapa, marcando o solicitante — ver avisarAbertura() e
  * avisarSolicitante(); token no segredo SLACK_BOT_TOKEN do GoDeploy.
  *
  * Senhas: hash PBKDF2-SHA256. A senha padrão antiga (que está no repositório público)
@@ -400,8 +401,11 @@ async function getTemplates(env) {
 
 /* Configurações gerais (Configurações → Regras de negócio), em kv 'config'.
  * slaDias: prazo de análise das NOVAS solicitações (as abertas mantêm o prazo que receberam). */
-const AVISOS_PADRAO = { status: true, documentos: true, chat: false };
-const CONFIG_PADRAO = { slaDias: 7, avisosSlack: AVISOS_PADRAO };
+const AVISOS_PADRAO = { abertura: true, status: true, documentos: true, chat: false };
+const CANAL_PADRAO = "cadastro-fornecedor-b2b";
+const CONFIG_PADRAO = { slaDias: 7, avisosSlack: AVISOS_PADRAO, canalSlack: CANAL_PADRAO };
+// Nome do canal (com ou sem #) ou id (C…/G…).
+const canalValido = (c) => typeof c === "string" && (/^#?[a-z0-9._-]{1,80}$/.test(c.trim()) || /^[CG][A-Z0-9]{6,}$/.test(c.trim()));
 const slaDiasValido = (v) => Number.isInteger(Number(v)) && Number(v) >= 1 && Number(v) <= 90;
 const avisosValidos = (a) => Object.fromEntries(Object.keys(AVISOS_PADRAO).map((k) => [k, a && typeof a[k] === "boolean" ? a[k] : AVISOS_PADRAO[k]]));
 async function getConfig(env) {
@@ -411,6 +415,7 @@ async function getConfig(env) {
     ...CONFIG_PADRAO,
     ...(slaDiasValido(salvo.slaDias) ? { slaDias: Number(salvo.slaDias) } : {}),
     avisosSlack: avisosValidos(salvo.avisosSlack),
+    canalSlack: canalValido(salvo.canalSlack) ? salvo.canalSlack.trim() : CANAL_PADRAO,
   };
 }
 
@@ -623,7 +628,7 @@ async function itensEntrega(env, req) {
 }
 const entregaPublica = async (env, req) => (await itensEntrega(env, req)).map(({ _fileUrl, ...item }) => item);
 
-async function createCadastro(env, body) {
+async function createCadastro(env, body, origem = "") {
   const digits = onlyDigits(body.cnpj);
   if (!cnpjValido(digits)) return json({ error: "invalid_cnpj" }, 400);
   const d = body.dados || {};
@@ -694,6 +699,11 @@ async function createCadastro(env, body) {
       id: `n-${now}-${randomToken(3)}`, ts: now, read: false, audience: "interno", requestId: id, color: "#00B8D9",
       message: `Nova solicitação de cadastro recebida (${id}) de ${req.parceiro}.`,
     });
+    // Mensagem principal do chamado no canal do Slack (nunca impede a abertura).
+    try {
+      const avisos = await avisarAbertura(env, req, origem);
+      if (avisos.length) await gravarRequest(env, { ...req, avisos: [...(req.avisos || []), ...avisos] });
+    } catch (e) { console.log("[slack] abertura", id, String(e && e.message)); }
     return json({ id, abertura: req.abertura, prazo: req.prazo, entregues: await entregaPublica(env, req) }, 201);
   }
   return json({ error: "busy" }, 503);
@@ -797,19 +807,26 @@ function mesclarChamado(atual, recebido) {
     acessoToken: recebido.acessoToken || atual.acessoToken || "",
     entregaToken: recebido.entregaToken || atual.entregaToken || "",
     avisos: atual.avisos || [], // histórico de avisos ao solicitante: só o servidor escreve
+    ...(atual.slackThread ? { slackThread: atual.slackThread } : {}),
+    ...(atual.slackUsuarioId ? { slackUsuarioId: atual.slackUsuarioId } : {}),
   };
 }
-/* ------------------------ avisos ao solicitante no Slack ------------------------ *
- * Quando a equipe grava o chamado (PUT /api/requests/:id), compara com a versão do banco e
- * manda mensagem direta no Slack ao solicitante (achado pelo e-mail dele) sobre:
- *   status   — mudança de status (Aguardando devolutiva leva o detalhe do que enviar);
- *   documentos — documento liberado pela equipe para download;
- *   chat     — mensagem nova da equipe no chat (desligado por padrão).
- * Liga/desliga em Configurações (config.avisosSlack). Token: segredo SLACK_BOT_TOKEN do
- * GoDeploy (nunca no código); sem ele nada é enviado. Escopos do app do Slack:
+/* -------------------------- avisos no canal do Slack -------------------------- *
+ * Tudo vai para o canal da equipe (config.canalSlack, padrão #cadastro-fornecedor-b2b):
+ *   abertura   — nova solicitação: mensagem principal do chamado no canal (req.slackThread);
+ *   status     — mudança de etapa (Aguardando devolutiva leva o que enviar);
+ *   documentos — documento liberado pela equipe;
+ *   chat       — mensagem nova da equipe no chat (desligado por padrão).
+ * As três últimas são respostas na conversa (thread) da mensagem principal; chamado sem
+ * mensagem principal (ex.: aberto antes do Slack) ganha uma na primeira atualização.
+ * Toda mensagem marca o solicitante (<@id>, achado pelo e-mail da abertura; sem conta no
+ * Slack, vai o e-mail em texto). Liga/desliga e canal em Configurações (config.avisosSlack,
+ * config.canalSlack). Token: segredo SLACK_BOT_TOKEN do GoDeploy (nunca no código); sem ele
+ * nada é enviado. Escopos do app do Slack (e só estes):
  *   users:read + users:read.email → slackUsuarioPorEmail() (users.lookupByEmail)
- *   chat:write                    → slackEnviarDireta()    (chat.postMessage)
- * Cada aviso fica em req.avisos (com chave, para não repetir se a tela gravar de novo). */
+ *   chat:write                    → slackPostar()          (chat.postMessage)
+ * O app precisa estar no canal (/invite @app). Cada aviso fica em req.avisos (com chave,
+ * para não repetir se a tela gravar o chamado de novo). */
 const ROTULO_STATUS = {
   NOVA: "Nova", EM_ANALISE: "Em análise", AGUARDANDO: "Aguardando devolutiva",
   JURIDICO: "Submetido ao Jurídico", FISCAL: "Submetido ao Fiscal", FINANCEIRO: "Submetido ao Financeiro",
@@ -835,16 +852,60 @@ async function slackUsuarioPorEmail(env, email) {
   const j = await slackChamar(env, `users.lookupByEmail?email=${encodeURIComponent(email)}`, { method: "GET" });
   return j.ok && j.user ? { id: j.user.id } : { erro: j.error === "users_not_found" ? "não encontrado no Slack" : `Slack: ${j.error}` };
 }
-// Escopo chat:write. Mandar para o id do usuário entrega na conversa direta com o app.
-async function slackEnviarDireta(env, usuarioId, texto) {
+const ERRO_SLACK = { not_in_channel: "o app não está no canal (convide com /invite)", channel_not_found: "canal não encontrado", is_archived: "canal arquivado" };
+// Escopo chat:write. Com threadTs, responde na conversa da mensagem principal.
+async function slackPostar(env, canal, texto, threadTs) {
   const j = await slackChamar(env, "chat.postMessage", {
     method: "POST",
     headers: { "content-type": "application/json; charset=utf-8" },
-    body: JSON.stringify({ channel: usuarioId, text: texto, unfurl_links: false }),
+    body: JSON.stringify({ channel: canal, text: texto, unfurl_links: false, ...(threadTs ? { thread_ts: threadTs } : {}) }),
   });
-  return j.ok ? {} : { erro: `Slack: ${j.error}` };
+  return j.ok ? { ts: j.ts, canal: j.channel || canal } : { erro: `Slack: ${ERRO_SLACK[j.error] || j.error}` };
 }
 const slackEscapar = (t) => String(t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const canalDestino = (c) => (/^[CG][A-Z0-9]{6,}$/.test(c) ? c : `#${String(c || CANAL_PADRAO).replace(/^#/, "")}`);
+
+// Como marcar o solicitante: <@id> se ele tem conta no Slack; senão o e-mail em texto.
+async function marcacaoSolicitante(env, req) {
+  const email = lower(req.emailSolicitante || req.ownerEmail || "");
+  if (!emailValido(email)) return { texto: "(solicitante sem e-mail)", email: "" };
+  if (req.slackUsuarioId) return { texto: `<@${req.slackUsuarioId}>`, email, id: req.slackUsuarioId };
+  const u = await slackUsuarioPorEmail(env, email);
+  if (u.id) req.slackUsuarioId = u.id;
+  return u.id ? { texto: `<@${u.id}>`, email, id: u.id } : { texto: email, email, aviso: u.erro };
+}
+function textoAbertura(req, quem, origem) {
+  const empresa = { bb: "BB Indústria", go: "Go Comércio" }[req.empresaGocase] || "a definir";
+  return [
+    `:new: *Nova solicitação de cadastro ${req.id}*`,
+    `*Cliente:* ${slackEscapar(req.parceiro || "")} · CNPJ ${slackEscapar(req.cnpj || "—")} · ${slackEscapar(req.uf || "—")}`,
+    `*Solicitante:* ${quem}`,
+    `*Empresa gocase:* ${empresa} · *Prazo:* ${slackEscapar(req.prazo || "—")}`,
+    origem ? `<${origem}/|Abrir a plataforma> · as atualizações deste chamado ficam nesta conversa` : "",
+  ].filter(Boolean).join("\n");
+}
+// Garante a mensagem principal do chamado no canal (grava req.slackThread).
+async function garantirMensagemPrincipal(env, req, cfg, quem, origem) {
+  if (req.slackThread && req.slackThread.ts) return {};
+  const r = await slackPostar(env, canalDestino(cfg.canalSlack), textoAbertura(req, quem.texto, origem));
+  if (r.erro) return r;
+  req.slackThread = { canal: r.canal, ts: r.ts };
+  return {};
+}
+const registrarAviso = (a, quem, erro) => ({
+  chave: a.chave, tipo: a.tipo, canal: "slack", para: quem.email, ts: Date.now(),
+  ...(erro ? { erro } : { ok: true }), ...(!erro && quem.aviso ? { obs: `solicitante ${quem.aviso} — marcado pelo e-mail` } : {}),
+});
+
+// Nova solicitação (POST /api/public/cadastro): mensagem principal no canal.
+async function avisarAbertura(env, req, origem) {
+  if (!env.SLACK_BOT_TOKEN) return [];
+  const cfg = await getConfig(env);
+  if (!cfg.avisosSlack.abertura) return [];
+  const quem = await marcacaoSolicitante(env, req);
+  const r = await garantirMensagemPrincipal(env, req, cfg, quem, origem);
+  return [registrarAviso({ chave: "abertura", tipo: "abertura" }, quem, r.erro)];
+}
 
 // O que mudou entre a versão do banco e a gravada agora, já filtrado pelas preferências.
 function avisosPendentes(anterior, req, prefs) {
@@ -854,14 +915,14 @@ function avisosPendentes(anterior, req, prefs) {
     const mov = [...(req.movimentos || [])].reverse().find((m) => m && m.status === req.status);
     const detalhe = req.status === "AGUARDANDO" && mov && mov.text ? mov.text : "";
     lista.push({ chave: `status:${req.status}:${(mov && mov.ts) || req.ultimaAtualizTs || ""}`, tipo: "status",
-      linha: `mudou para *${ROTULO_STATUS[req.status]}*.${detalhe ? `\n> ${slackEscapar(detalhe)}` : ""}` });
+      linha: `etapa atualizada: *${ROTULO_STATUS[anterior.status] || anterior.status}* → *${ROTULO_STATUS[req.status]}*.${detalhe ? `\n> ${slackEscapar(detalhe)}` : ""}` });
   }
   if (prefs.documentos) {
     const antes = new Set((anterior.docsEnviados || []).filter((e) => e.liberado).map((e) => String(e.docId)));
     for (const e of req.docsEnviados || []) {
       if (e.liberado && !antes.has(String(e.docId)))
         lista.push({ chave: `doc:${e.docId}:${e.liberadoTs || ""}`, tipo: "documento",
-          linha: `tem um documento liberado para você: *${slackEscapar(e.nome || "documento")}*. Baixe em "Acompanhar solicitação".` });
+          linha: `documento liberado: *${slackEscapar(e.nome || "documento")}* — baixe em "Acompanhar solicitação".` });
     }
   }
   if (prefs.chat) {
@@ -869,29 +930,25 @@ function avisosPendentes(anterior, req, prefs) {
     for (const m of req.chat || []) {
       if (m && m.id && m.role !== "cliente" && !m.excluida && !antes.has(m.id))
         lista.push({ chave: `chat:${m.id}`, tipo: "chat",
-          linha: `tem uma mensagem nova da equipe gocase: "${slackEscapar(String(m.texto || "(anexo)").slice(0, 280))}"` });
+          linha: `nova mensagem da equipe no chat: "${slackEscapar(String(m.texto || "(anexo)").slice(0, 280))}"` });
     }
   }
   const enviados = new Set((req.avisos || []).map((a) => a.chave));
   return lista.filter((a) => !enviados.has(a.chave));
 }
+// Atualização gravada pela equipe (PUT /api/requests/:id): respostas na conversa do chamado.
 async function avisarSolicitante(env, anterior, req, origem) {
   if (!env.SLACK_BOT_TOKEN) return [];
-  const { avisosSlack } = await getConfig(env);
-  const pendentes = avisosPendentes(anterior, req, avisosSlack);
+  const cfg = await getConfig(env);
+  const pendentes = avisosPendentes(anterior, req, cfg.avisosSlack);
   if (!pendentes.length) return [];
-  const email = lower(req.emailSolicitante || req.ownerEmail || "");
-  const ts = Date.now();
-  const registrar = (a, erro) => ({ chave: a.chave, tipo: a.tipo, canal: "slack", para: email, ts, ...(erro ? { erro } : { ok: true }) });
-  if (!emailValido(email)) return pendentes.map((a) => registrar(a, "solicitante sem e-mail válido"));
-  const usuario = await slackUsuarioPorEmail(env, email);
-  if (usuario.erro) return pendentes.map((a) => registrar(a, usuario.erro));
-  const cabecalho = `*Cadastro de Fornecedores gocase* — pedido *${req.id}* (${slackEscapar(req.parceiro || "")})`;
-  const rodape = `<${origem}/|Acompanhar solicitação> (use o protocolo ${req.id} ou o seu e-mail)`;
+  const quem = await marcacaoSolicitante(env, req);
+  const principal = await garantirMensagemPrincipal(env, req, cfg, quem, origem);
+  if (principal.erro) return pendentes.map((a) => registrarAviso(a, quem, principal.erro));
   const resultado = [];
   for (const a of pendentes) {
-    const envio = await slackEnviarDireta(env, usuario.id, `${cabecalho}\nSeu pedido ${a.linha}\n${rodape}`);
-    resultado.push(registrar(a, envio.erro));
+    const envio = await slackPostar(env, req.slackThread.canal, `${quem.texto} ${a.linha}`, req.slackThread.ts);
+    resultado.push(registrarAviso(a, quem, envio.erro));
   }
   return resultado;
 }
@@ -1067,7 +1124,7 @@ export default {
       if (path === "/api/public/cadastro" && method === "POST") {
         const body = (await request.json().catch(() => null)) || null;
         if (!body) return json({ error: "invalid_body" }, 400);
-        return await createCadastro(env, body);
+        return await createCadastro(env, body, new URL(request.url).origin);
       }
 
       if (path.startsWith("/api/public/chamado/")) {
@@ -1148,7 +1205,9 @@ export default {
         if (!isManager) return json({ error: "forbidden" }, 403);
         const body = (await request.json().catch(() => null)) || null;
         if (!body || !slaDiasValido(body.slaDias)) return json({ error: "invalid_sla" }, 400);
-        const config = { ...(await getConfig(env)), slaDias: Number(body.slaDias), avisosSlack: avisosValidos(body.avisosSlack) };
+        if (body.canalSlack !== undefined && !canalValido(body.canalSlack)) return json({ error: "invalid_channel" }, 400);
+        const atualCfg = await getConfig(env);
+        const config = { ...atualCfg, slaDias: Number(body.slaDias), avisosSlack: avisosValidos(body.avisosSlack), canalSlack: body.canalSlack !== undefined ? body.canalSlack.trim() : atualCfg.canalSlack };
         await env.DB.exec(
           "INSERT INTO kv (k, v) VALUES ('config', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
           [JSON.stringify(config)],
