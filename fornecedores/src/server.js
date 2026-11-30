@@ -131,11 +131,23 @@ function ensureSchema(env) {
         "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_ts INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS login_attempts (email TEXT PRIMARY KEY, fails INTEGER NOT NULL, first_ts INTEGER NOT NULL)",
       ];
-      for (const sql of ddl) await env.DB.exec(sql, []);
-      await secureAccounts(env);
-      await normalizarAcervo(env);
-      await encurtarProtocolos(env);
-      await migrarStatusAntigos(env);
+      // Parte essencial (tabelas e contas): uma nova tentativa se o banco falhar de passagem.
+      for (let tentativa = 1; ; tentativa++) {
+        try {
+          for (const sql of ddl) await env.DB.exec(sql, []);
+          await secureAccounts(env);
+          break;
+        } catch (e) {
+          console.log(`[erro] preparo do banco, tentativa ${tentativa}:`, String((e && e.message) || e).slice(0, 300));
+          if (tentativa >= 2) throw e;
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+      // Migrações de dados (idempotentes, já aplicadas em produção): se falharem, o servidor
+      // segue funcionando e a próxima instância tenta de novo — nunca derrubam o login.
+      for (const [nome, migrar] of [["normalizarAcervo", normalizarAcervo], ["encurtarProtocolos", encurtarProtocolos], ["migrarStatusAntigos", migrarStatusAntigos]]) {
+        try { await migrar(env); } catch (e) { console.log(`[erro] migração ${nome}:`, String((e && e.message) || e).slice(0, 300)); }
+      }
     })().catch((e) => {
       schemaReady = null;
       throw e;
@@ -1107,6 +1119,7 @@ export default {
     const method = request.method;
 
     if (!path.startsWith("/api/")) return json({ error: "not_found" }, 404);
+    if (path === "/api/health") return json({ ok: true }); // só diz que o servidor está de pé (não toca no banco)
 
     try {
       await ensureSchema(env);
