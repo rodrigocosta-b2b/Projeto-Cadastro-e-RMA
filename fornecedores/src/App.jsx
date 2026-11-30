@@ -302,13 +302,27 @@ function renderTemplate(tpl, { id, cliente, status }) {
    a camada cai automaticamente para o localStorage do navegador. O modo é
    detectado uma vez por sessão via GET /api/health. */
 let _dbMode = null; // "remote" | "local"
+let _dbModeBusca = null;
+// O modo local (localStorage) é só para o desenvolvimento (localhost sem worker). No site
+// publicado, uma falha do /api/health (ex.: servidor reiniciando logo após um deploy) é
+// tentada de novo e, se persistir, o app segue em modo remoto — assim o login mostra
+// "não foi possível conectar" em vez de cair no modo local e dizer "senha inválida".
+const EH_DESENVOLVIMENTO = typeof location !== "undefined" && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
 async function dbMode() {
   if (_dbMode) return _dbMode;
-  try {
-    const r = await fetch("/api/health", { headers: { Accept: "application/json" } });
-    const j = r.ok ? await r.json().catch(() => null) : null;
-    _dbMode = j && j.ok ? "remote" : "local";
-  } catch (e) { _dbMode = "local"; }
+  if (!_dbModeBusca) _dbModeBusca = (async () => {
+    for (let tentativa = 0; tentativa < 3; tentativa++) {
+      try {
+        const r = await fetch("/api/health", { headers: { Accept: "application/json" } });
+        const j = r.ok ? await r.json().catch(() => null) : null;
+        if (j && j.ok) return "remote";
+      } catch (e) { }
+      if (EH_DESENVOLVIMENTO) break;
+      await new Promise(res => setTimeout(res, 800 * (tentativa + 1)));
+    }
+    return EH_DESENVOLVIMENTO ? "local" : "remote";
+  })();
+  _dbMode = await _dbModeBusca;
   return _dbMode;
 }
 const TOKEN_KEY = "gocase_forn_token_v1";
@@ -419,6 +433,7 @@ const db = {
         if (r.status === 200) { const j = await r.json(); setToken(j.token); return { ok: true, user: j.user }; }
         if (r.status === 403) return { ok: false, reason: "inactive" };
         if (r.status === 429) return { ok: false, reason: "throttled" };
+        if (r.status !== 401 && r.status !== 400) return { ok: false, reason: "error" }; // servidor fora (5xx), não é a senha
         return { ok: false, reason: "invalid" };
       } catch (e) { return { ok: false, reason: "error" }; }
     }
