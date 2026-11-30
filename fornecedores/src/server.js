@@ -1111,6 +1111,7 @@ export default {
     try {
       await ensureSchema(env);
     } catch (e) {
+      console.log("[erro] banco indisponível ao preparar o esquema:", String((e && e.message) || e).slice(0, 300));
       return json({ error: "db_unavailable" }, 500);
     }
 
@@ -1370,6 +1371,7 @@ export default {
 
       return json({ error: "not_found" }, 404);
     } catch (e) {
+      console.log("[erro]", method, path, String((e && e.message) || e).slice(0, 300));
       return json({ error: "server_error" }, 500);
     }
   },
