@@ -414,20 +414,26 @@ async function getTemplates(env) {
 
 /* Configurações gerais (Configurações → Regras de negócio), em kv 'config'.
  * slaDias: prazo de análise das NOVAS solicitações (as abertas mantêm o prazo que receberam). */
-const AVISOS_PADRAO = { abertura: true, status: true, documentos: true, chat: false };
+const AVISOS_PADRAO = { abertura: true, status: true, documentos: true, chat: true };
+// avisosV 2: o aviso de mensagem nova no chat passou a vir ligado — configuração salva antes
+// disso (sem avisosV) tem o chat ligado uma única vez; quem desliga depois, em Configurações, é respeitado.
+const AVISOS_VERSAO = 2;
 const CANAL_PADRAO = "cadastro-fornecedor-b2b";
 const CONFIG_PADRAO = { slaDias: 7, avisosSlack: AVISOS_PADRAO, canalSlack: CANAL_PADRAO };
 // Nome do canal (com ou sem #) ou id (C…/G…).
 const canalValido = (c) => typeof c === "string" && (/^#?[a-z0-9._-]{1,80}$/.test(c.trim()) || /^[CG][A-Z0-9]{6,}$/.test(c.trim()));
 const slaDiasValido = (v) => Number.isInteger(Number(v)) && Number(v) >= 1 && Number(v) <= 90;
-const avisosValidos = (a) => Object.fromEntries(Object.keys(AVISOS_PADRAO).map((k) => [k, a && typeof a[k] === "boolean" ? a[k] : AVISOS_PADRAO[k]]));
+const avisosValidos = (a, versao = AVISOS_VERSAO) => ({
+  ...Object.fromEntries(Object.keys(AVISOS_PADRAO).map((k) => [k, a && typeof a[k] === "boolean" ? a[k] : AVISOS_PADRAO[k]])),
+  ...(versao < AVISOS_VERSAO ? { chat: true } : {}),
+});
 async function getConfig(env) {
   const r = await env.DB.query("SELECT v FROM kv WHERE k = 'config'", []);
   const salvo = (r.rows && r.rows[0] && parse(r.rows[0].v)) || {};
   return {
     ...CONFIG_PADRAO,
     ...(slaDiasValido(salvo.slaDias) ? { slaDias: Number(salvo.slaDias) } : {}),
-    avisosSlack: avisosValidos(salvo.avisosSlack),
+    avisosSlack: avisosValidos(salvo.avisosSlack, Number(salvo.avisosV) || 1),
     canalSlack: canalValido(salvo.canalSlack) ? salvo.canalSlack.trim() : CANAL_PADRAO,
   };
 }
@@ -932,7 +938,7 @@ async function avisarAbertura(env, req, origem) {
 }
 
 // O que mudou entre a versão do banco e a gravada agora, já filtrado pelas preferências.
-function avisosPendentes(anterior, req, prefs) {
+function avisosPendentes(anterior, req, prefs, origem = "") {
   if (!anterior) return [];
   const lista = [];
   if (prefs.status && anterior.status !== req.status && ROTULO_STATUS[req.status]) {
@@ -950,12 +956,13 @@ function avisosPendentes(anterior, req, prefs) {
     }
   }
   if (prefs.chat) {
+    // Mensagem da equipe que o solicitante ainda não tinha: um aviso por gravação (com a
+    // contagem), sem repetir o texto no canal — ele lê no chat do chamado.
     const antes = new Set((anterior.chat || []).map((m) => m && m.id));
-    for (const m of req.chat || []) {
-      if (m && m.id && m.role !== "cliente" && !m.excluida && !antes.has(m.id))
-        lista.push({ chave: `chat:${m.id}`, tipo: "chat",
-          linha: `nova mensagem da equipe no chat: "${slackEscapar(String(m.texto || "(anexo)").slice(0, 280))}"` });
-    }
+    const novas = (req.chat || []).filter((m) => m && m.id && m.role !== "cliente" && !m.excluida && !antes.has(m.id));
+    if (novas.length)
+      lista.push({ chave: `chat:${novas[novas.length - 1].id}`, tipo: "chat",
+        linha: `${novas.length > 1 ? `você tem ${novas.length} novas mensagens` : "você tem uma nova mensagem"} da equipe gocase para ler no chat do chamado. <${origem}/|Abrir "Acompanhar solicitação"> e use o protocolo ${req.id} ou o seu e-mail.` });
   }
   const enviados = new Set((req.avisos || []).map((a) => a.chave));
   return lista.filter((a) => !enviados.has(a.chave));
@@ -964,7 +971,7 @@ function avisosPendentes(anterior, req, prefs) {
 async function avisarSolicitante(env, anterior, req, origem) {
   if (!slackPronto(env)) return [];
   const cfg = await getConfig(env);
-  const pendentes = avisosPendentes(anterior, req, cfg.avisosSlack);
+  const pendentes = avisosPendentes(anterior, req, cfg.avisosSlack, origem);
   if (!pendentes.length) return [];
   const quem = await marcacaoSolicitante(env, req);
   const principal = await garantirMensagemPrincipal(env, req, cfg, quem, origem);
@@ -1242,7 +1249,7 @@ export default {
         if (!body || !slaDiasValido(body.slaDias)) return json({ error: "invalid_sla" }, 400);
         if (body.canalSlack !== undefined && !canalValido(body.canalSlack)) return json({ error: "invalid_channel" }, 400);
         const atualCfg = await getConfig(env);
-        const config = { ...atualCfg, slaDias: Number(body.slaDias), avisosSlack: avisosValidos(body.avisosSlack), canalSlack: body.canalSlack !== undefined ? body.canalSlack.trim() : atualCfg.canalSlack };
+        const config = { ...atualCfg, slaDias: Number(body.slaDias), avisosSlack: avisosValidos(body.avisosSlack), avisosV: AVISOS_VERSAO, canalSlack: body.canalSlack !== undefined ? body.canalSlack.trim() : atualCfg.canalSlack };
         await env.DB.exec(
           "INSERT INTO kv (k, v) VALUES ('config', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
           [JSON.stringify(config)],

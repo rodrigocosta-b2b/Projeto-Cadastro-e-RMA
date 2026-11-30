@@ -245,12 +245,12 @@ const CONFIG_KEY = "gocase_forn_config_v1";
 // Configurações gerais (Configurações → Regras de negócio). slaDias: prazo das NOVAS solicitações.
 // avisosSlack: o que vai para o canal do Slack (canalSlack), sempre marcando o solicitante.
 // A abertura é a mensagem principal do chamado; os demais avisos respondem na conversa dela.
-const CONFIG_PADRAO = { slaDias: 7, avisosSlack: { abertura: true, status: true, documentos: true, chat: false }, canalSlack: "cadastro-fornecedor-b2b" };
+const CONFIG_PADRAO = { slaDias: 7, avisosSlack: { abertura: true, status: true, documentos: true, chat: true }, canalSlack: "cadastro-fornecedor-b2b" };
 const AVISOS_SLACK = [
   ["abertura", "Nova solicitação", "Mensagem principal do chamado no canal, com cliente, CNPJ, empresa gocase e prazo."],
   ["status", "Mudança de etapa", "Resposta na conversa do chamado (ex.: Em análise → Submetido ao Jurídico). Em Aguardando devolutiva vai junto o que enviar."],
   ["documentos", "Documento liberado", "Resposta na conversa quando a equipe envia um documento ao solicitante."],
-  ["chat", "Mensagem da equipe no chat", "Resposta na conversa a cada mensagem da equipe no chat do chamado."],
+  ["chat", "Mensagem nova no chat", "Avisa o solicitante (marcando) que há mensagem da equipe para ler no chat. Um aviso por mensagem enviada; o texto não vai para o canal."],
 ];
 // Acervo de documentos que o fornecedor pode pedir no cadastro. Gerenciado por
 // admins/gestores na aba "Acervo de documentos". Cada item tem `documento` (nome sem a
