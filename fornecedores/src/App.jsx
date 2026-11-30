@@ -3347,6 +3347,17 @@ function Config({ toast, templates, onSaveTemplates, config, onSaveConfig, podeE
   const [avisos, setAvisos] = useState({ ...CONFIG_PADRAO.avisosSlack, ...(config?.avisosSlack || {}) });
   useEffect(() => { setAvisos({ ...CONFIG_PADRAO.avisosSlack, ...(config?.avisosSlack || {}) }); }, [JSON.stringify(config?.avisosSlack || {})]);
   const [canal, setCanal] = useState(config?.canalSlack || CONFIG_PADRAO.canalSlack);
+  const [testandoSlack, setTestandoSlack] = useState(false);
+  const [resultadoSlack, setResultadoSlack] = useState(null);
+  // Só valida o token (o servidor chama auth.test do Slack): não posta nada no canal.
+  const testarSlack = async () => {
+    setTestandoSlack(true); setResultadoSlack(null);
+    try {
+      const r = await apiJSON("POST", "/api/slack/teste", {});
+      setResultadoSlack(r.ok ? await r.json() : { ok: false, erro: "Não foi possível testar agora." });
+    } catch (e) { setResultadoSlack({ ok: false, erro: "Não foi possível testar agora." }); }
+    finally { setTestandoSlack(false); }
+  };
   useEffect(() => { setCanal(config?.canalSlack || CONFIG_PADRAO.canalSlack); }, [config?.canalSlack]);
   const canalOk = /^#?[a-z0-9._-]{1,80}$/.test(canal.trim()) || /^[CG][A-Z0-9]{6,}$/.test(canal.trim());
   const alterouAvisos = JSON.stringify(avisos) !== JSON.stringify({ ...CONFIG_PADRAO.avisosSlack, ...(config?.avisosSlack || {}) })
@@ -3407,8 +3418,16 @@ function Config({ toast, templates, onSaveTemplates, config, onSaveConfig, podeE
         <p className="text-xs mb-3" style={{ color: config?.slackConfigurado ? C.muted : C.danger }}>
           {config?.slackConfigurado
             ? "Cada chamado ganha uma mensagem no canal na abertura; as atualizações respondem na conversa dela, marcando o solicitante pelo e-mail informado na abertura. Cada chamado mostra os avisos enviados."
-            : "O Slack ainda não está conectado (falta o token do app no GoDeploy). As escolhas abaixo valem assim que for conectado."}
+            : config?.slackTipo === "webhook" ? "O segredo SLACK_API do GoDeploy é um link de webhook — a integração precisa do token do bot (começa com xoxb-). Troque o valor do segredo."
+            : config?.slackTipo === "desconhecido" ? "O segredo SLACK_API do GoDeploy não parece um token do Slack (deveria começar com xoxb-). Confira o valor."
+            : "O Slack ainda não está conectado (falta o segredo SLACK_API com o token do bot no GoDeploy). As escolhas abaixo valem assim que for conectado."}
         </p>
+        {podeEditarRegras && config?.slackTipo && (
+          <div className="flex items-center gap-3 flex-wrap mb-3">
+            <Btn variant="outline" icon={testandoSlack ? Loader2 : RefreshCw} onClick={testarSlack} disabled={testandoSlack}>Testar conexão</Btn>
+            {resultadoSlack && <span className="text-xs font-semibold" style={{ color: resultadoSlack.ok ? C.green : C.danger }}>{resultadoSlack.ok ? `Conectado como ${resultadoSlack.app} (${resultadoSlack.equipe}). Não esqueça do /invite no canal.` : resultadoSlack.erro}</span>}
+          </div>
+        )}
         <label htmlFor="canal-slack" className="text-xs font-semibold" style={{ color: C.muted }}>Canal</label>
         <input id="canal-slack" value={canal} disabled={!podeEditarRegras} onChange={e => setCanal(e.target.value)} placeholder="cadastro-fornecedor-b2b"
           className="mt-1 mb-1 w-full rounded-xl border px-3 py-2 text-sm bg-white" style={{ borderColor: canalOk ? C.line : C.danger }} />

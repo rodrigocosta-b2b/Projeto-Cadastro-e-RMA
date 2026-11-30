@@ -14,7 +14,7 @@
  *
  * Avisos no canal do Slack (#cadastro-fornecedor-b2b): mensagem principal na abertura e
  * respostas na conversa a cada etapa, marcando o solicitante — ver avisarAbertura() e
- * avisarSolicitante(); token no segredo SLACK_BOT_TOKEN do GoDeploy.
+ * avisarSolicitante(); token de bot no segredo SLACK_API do GoDeploy.
  *
  * Senhas: hash PBKDF2-SHA256. A senha padrão antiga (que está no repositório público)
  * é recusada no login e, se alguma conta ainda a usa, é trocada pela senha do segredo
@@ -57,6 +57,7 @@
  *   PUT    /api/config {slaDias}               → prazo (dias, 1–90) das novas solicitações (ADMIN/GESTOR)
  *   GET    /api/acervo | PUT/DELETE /api/acervo/:id  (mutação: ADMIN/GESTOR)
  *   POST   /api/files | GET /api/files/:id[?download=1]
+ *   POST   /api/slack/teste                    → valida o token do Slack (auth.test; ADMIN/GESTOR)
  *   GET    /api/reseller-lookup?cnpj=           → base de clientes gocase (Datamart)
  */
 
@@ -821,7 +822,7 @@ function mesclarChamado(atual, recebido) {
  * mensagem principal (ex.: aberto antes do Slack) ganha uma na primeira atualização.
  * Toda mensagem marca o solicitante (<@id>, achado pelo e-mail da abertura; sem conta no
  * Slack, vai o e-mail em texto). Liga/desliga e canal em Configurações (config.avisosSlack,
- * config.canalSlack). Token: segredo SLACK_BOT_TOKEN do GoDeploy (nunca no código); sem ele
+ * config.canalSlack). Token de bot (xoxb-…): segredo SLACK_API do GoDeploy (nunca no código); sem ele
  * nada é enviado. Escopos do app do Slack (e só estes):
  *   users:read + users:read.email → slackUsuarioPorEmail() (users.lookupByEmail)
  *   chat:write                    → slackPostar()          (chat.postMessage)
@@ -832,14 +833,25 @@ const ROTULO_STATUS = {
   JURIDICO: "Submetido ao Jurídico", FISCAL: "Submetido ao Fiscal", FINANCEIRO: "Submetido ao Financeiro",
   CONCLUIDA: "Concluída", RECADASTRO: "Recadastro",
 };
-const SLACK_API = (env) => env.SLACK_API_BASE || "https://slack.com/api"; // SLACK_API_BASE só para testes locais
+const SLACK_URL = (env) => env.SLACK_API_BASE || "https://slack.com/api"; // SLACK_API_BASE só para testes locais
+// Token do bot: segredo SLACK_API (ou SLACK_BOT_TOKEN). Só vale token de bot/app do Slack (xox…);
+// um link de webhook (https://hooks.slack.com/…) não serve — não marca pessoas nem responde em conversa.
+const slackToken = (env) => String(env.SLACK_API || env.SLACK_BOT_TOKEN || "").trim();
+function slackTipo(env) {
+  const t = slackToken(env);
+  if (!t) return "";
+  if (/^xox[bpa]-/.test(t)) return "bot";
+  if (/^https:\/\/hooks\.slack\.com\//.test(t)) return "webhook";
+  return "desconhecido";
+}
+const slackPronto = (env) => slackTipo(env) === "bot";
 async function slackChamar(env, metodo, opcoes) {
   const controle = new AbortController();
   const tempo = setTimeout(() => controle.abort(), 6000);
   try {
-    const r = await fetch(`${SLACK_API(env)}/${metodo}`, {
+    const r = await fetch(`${SLACK_URL(env)}/${metodo}`, {
       ...opcoes, signal: controle.signal,
-      headers: { Authorization: `Bearer ${env.SLACK_BOT_TOKEN}`, ...(opcoes.headers || {}) },
+      headers: { Authorization: `Bearer ${slackToken(env)}`, ...(opcoes.headers || {}) },
     });
     const j = await r.json().catch(() => ({}));
     return j && j.ok ? j : { ok: false, error: (j && j.error) || `http_${r.status}` };
@@ -899,7 +911,7 @@ const registrarAviso = (a, quem, erro) => ({
 
 // Nova solicitação (POST /api/public/cadastro): mensagem principal no canal.
 async function avisarAbertura(env, req, origem) {
-  if (!env.SLACK_BOT_TOKEN) return [];
+  if (!slackPronto(env)) return [];
   const cfg = await getConfig(env);
   if (!cfg.avisosSlack.abertura) return [];
   const quem = await marcacaoSolicitante(env, req);
@@ -938,7 +950,7 @@ function avisosPendentes(anterior, req, prefs) {
 }
 // Atualização gravada pela equipe (PUT /api/requests/:id): respostas na conversa do chamado.
 async function avisarSolicitante(env, anterior, req, origem) {
-  if (!env.SLACK_BOT_TOKEN) return [];
+  if (!slackPronto(env)) return [];
   const cfg = await getConfig(env);
   const pendentes = avisosPendentes(anterior, req, cfg.avisosSlack);
   if (!pendentes.length) return [];
@@ -1198,7 +1210,16 @@ export default {
           listAcervo(env),
           getConfig(env),
         ]);
-        return json({ users, requests, notifications, templates, acervo, config: { ...config, slackConfigurado: !!env.SLACK_BOT_TOKEN } });
+        return json({ users, requests, notifications, templates, acervo, config: { ...config, slackConfigurado: slackPronto(env), slackTipo: slackTipo(env) } });
+      }
+
+      // Testa o token do Slack (auth.test: não posta nada, não precisa de escopo).
+      if (path === "/api/slack/teste" && method === "POST") {
+        if (!isManager) return json({ error: "forbidden" }, 403);
+        const tipo = slackTipo(env);
+        if (tipo !== "bot") return json({ ok: false, tipo, erro: tipo === "webhook" ? "o segredo é um link de webhook; precisa do token do bot (xoxb-…)" : tipo ? "o segredo não parece um token do Slack (xoxb-…)" : "segredo do Slack não cadastrado" });
+        const j = await slackChamar(env, "auth.test", { method: "POST" });
+        return json(j.ok ? { ok: true, tipo, app: j.user || "", equipe: j.team || "" } : { ok: false, tipo, erro: `Slack: ${j.error}` });
       }
 
       if (path === "/api/config" && method === "PUT") {
