@@ -115,6 +115,58 @@ const StatCard = ({ icon: Icon, label, value, color, onClick }) => (
       <div className="text-xs" style={{ color: C.muted }}>{label}</div></div>
   </Card>
 );
+/* ===================== Avisos na tela (notificação do sistema) ===================== */
+/* A equipe é avisada na tela do computador (notificação do Windows/macOS) de cadastro novo e de
+   mensagem do solicitante. Funciona com o portal aberto (pode estar minimizado ou em outra aba):
+   o portal busca novidades a cada 20 s e compara com o que já tinha visto. É uma escolha por
+   navegador/computador (localStorage) e precisa da permissão do navegador. */
+const AVISO_TELA_KEY = "gocase_forn_aviso_tela_v1";
+const avisoTelaSuportado = () => typeof window !== "undefined" && "Notification" in window;
+const avisoTelaPermissao = () => (avisoTelaSuportado() ? window.Notification.permission : "unsupported");
+const avisoTelaLigado = () => { try { return localStorage.getItem(AVISO_TELA_KEY) === "1"; } catch (e) { return false; } };
+const definirAvisoTela = (on) => { try { if (on) localStorage.setItem(AVISO_TELA_KEY, "1"); else localStorage.removeItem(AVISO_TELA_KEY); } catch (e) { } };
+const LOGO_SVG_AVISO = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="128" height="128"><rect width="64" height="64" rx="14" fill="#0E1F44"/><path d="M18 11h19l11 11v29a4 4 0 0 1-4 4H18a4 4 0 0 1-4-4V15a4 4 0 0 1 4-4z" fill="#fff"/><path d="M37 11v8a3 3 0 0 0 3 3h8z" fill="#BFD4F6"/><rect x="20" y="25" width="18" height="3.5" rx="1.75" fill="#BFD4F6"/><rect x="20" y="32" width="13" height="3.5" rx="1.75" fill="#BFD4F6"/><rect x="20" y="39" width="8" height="3.5" rx="1.75" fill="#BFD4F6"/><circle cx="45" cy="46" r="11" fill="#3A6FC4" stroke="#0E1F44" stroke-width="3"/><path d="M40 46.2l3.6 3.6 6.6-7" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+let _iconeAviso = null;
+// A notificação do sistema pede imagem raster: converte a logo em PNG uma vez.
+function iconeAviso() {
+  if (!_iconeAviso) _iconeAviso = new Promise((ok) => {
+    try {
+      const img = new Image();
+      img.onload = () => { try { const c = document.createElement("canvas"); c.width = 128; c.height = 128; c.getContext("2d").drawImage(img, 0, 0, 128, 128); ok(c.toDataURL("image/png")); } catch (e) { ok(""); } };
+      img.onerror = () => ok("");
+      img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(LOGO_SVG_AVISO);
+    } catch (e) { ok(""); }
+  });
+  return _iconeAviso;
+}
+async function mostrarAvisoTela({ titulo, corpo, tag, aoClicar }) {
+  if (!avisoTelaSuportado() || window.Notification.permission !== "granted") return;
+  try {
+    const icon = await iconeAviso();
+    const n = new window.Notification(titulo, { body: corpo, tag, ...(icon ? { icon } : {}) });
+    n.onclick = () => { try { window.focus(); } catch (e) { } if (aoClicar) aoClicar(); try { n.close(); } catch (e) { } };
+  } catch (e) { }
+}
+// O que apareceu desde a última busca: chamado novo e mensagem nova do solicitante. A 1ª busca
+// só registra o que já existe (sem avisar); `base` guarda o que já foi visto.
+function novidadesDosChamados(lista, base) {
+  const out = [];
+  for (const r of lista) {
+    if (r.tipo !== "Cadastro") continue;
+    if (!base.reqs.has(r.id)) {
+      base.reqs.add(r.id);
+      if (base.pronto) out.push({ id: r.id, tag: `gcf-req-${r.id}`, titulo: "Nova solicitação de cadastro", corpo: `${r.parceiro || "Cliente"} · ${r.id}\nSolicitante: ${nomeSolicitante(r)}` });
+    }
+    for (const m of r.chat || []) {
+      if (!m || !m.id || m.role !== "cliente" || m.excluida || base.msgs.has(m.id)) continue;
+      base.msgs.add(m.id);
+      if (base.pronto) out.push({ id: r.id, tag: `gcf-msg-${m.id}`, titulo: `Mensagem de ${nomeSolicitante(r)} — ${r.id}`, corpo: String(m.texto || "(anexo)").slice(0, 140) });
+    }
+  }
+  base.pronto = true;
+  return out;
+}
+
 /* Logo da plataforma ("Ficha aprovada": ficha de cadastro com selo de check). O mesmo
    desenho é o ícone da aba (favicon em index.html). Cores fixas: funciona nos dois temas. */
 const LogoMarca = ({ size = 30 }) => (
@@ -3349,7 +3401,7 @@ function Relatorios({ toast, requests }) {
   );
 }
 
-function Config({ toast, templates, onSaveTemplates, config, onSaveConfig, podeEditarRegras }) {
+function Config({ toast, templates, onSaveTemplates, config, onSaveConfig, podeEditarRegras, avisoTela }) {
   const labels = { EM_ANALISE: "Em análise", AGUARDANDO: "Aguardando devolutiva", CONCLUIDA: "Concluída", RECADASTRO: "Recadastro" };
   const [tpl, setTpl] = useState({ ...DEFAULT_TEMPLATES, ...(templates || {}) });
   const setOne = (k) => (e) => setTpl(s => ({ ...s, [k]: e.target.value }));
@@ -3428,6 +3480,30 @@ function Config({ toast, templates, onSaveTemplates, config, onSaveConfig, podeE
         <div className="mt-4"><Btn icon={Save} onClick={() => { onSaveTemplates(tpl); toast("Modelos de resposta rápida salvos."); }}>Salvar modelos</Btn></div>
       </Card>
 
+      {avisoTela && (
+        <Card className="p-5 mb-4">
+          <h2 className="font-bold mb-1" style={{ color: C.text }}>Avisos na tela deste computador</h2>
+          <p className="text-xs mb-3" style={{ color: C.muted }}>
+            Uma notificação do sistema aparece na tela quando entra um <b>cadastro novo</b> ou o solicitante <b>manda mensagem</b> no chat. Clicar nela abre o chamado.
+            Funciona com o portal aberto (pode estar minimizado ou em outra aba). É uma escolha por navegador: cada pessoa ativa no seu computador.
+          </p>
+          {!avisoTela.suportado ? <p className="text-xs font-semibold" style={{ color: C.danger }}>Este navegador não mostra avisos na tela.</p> : (
+            <>
+              <p className="text-xs font-semibold mb-3" style={{ color: avisoTela.ligado ? C.green : avisoTela.permissao === "denied" ? C.danger : C.muted }}>
+                {avisoTela.ligado ? "Ativados neste navegador."
+                  : avisoTela.permissao === "denied" ? "Bloqueados pelo navegador: clique no cadeado ao lado do endereço do site, libere \"Notificações\" e ative aqui de novo."
+                  : "Desativados neste navegador."}
+              </p>
+              <div className="flex gap-2 flex-wrap">
+                {avisoTela.ligado
+                  ? <><Btn variant="outline" icon={Bell} onClick={avisoTela.testar}>Testar aviso</Btn><Btn variant="outline" color={C.danger} onClick={avisoTela.desativar}>Desativar</Btn></>
+                  : <Btn icon={Bell} onClick={avisoTela.ativar}>Ativar avisos na tela</Btn>}
+              </div>
+              <p className="text-[11px] mt-3" style={{ color: C.muted }}>Se nada aparecer, confira se o Windows está em "Não perturbe" / "Assistente de foco" e se o navegador pode enviar notificações.</p>
+            </>
+          )}
+        </Card>
+      )}
       <Card className="p-5 mb-4">
         <h2 className="font-bold mb-1" style={{ color: C.text }}>Avisos no Slack</h2>
         <p className="text-xs mb-3" style={{ color: config?.slackConfigurado ? C.muted : C.danger }}>
@@ -4126,11 +4202,19 @@ export default function App() {
 
   // Hidrata o portal interno (só depois do login — o servidor exige sessão da equipe).
   // Na primeira execução (base vazia) semeia templates e acervo padrão.
+  // Avisos na tela: o que já foi visto (para só avisar do que é novo) e se este navegador os ligou.
+  const baseVistos = useRef({ reqs: new Set(), msgs: new Set(), pronto: false });
+  const [avisoTelaAtivo, setAvisoTelaAtivo] = useState(() => avisoTelaLigado() && avisoTelaPermissao() === "granted");
+  const avisarNaTela = useRef(() => { });
   const loadInternalData = async () => {
     const data = await db.bootstrap();
     if (!data) return false;
     setUsers(Array.isArray(data.users) ? data.users : []);
-    if (Array.isArray(data.requests)) setRequests(db.comPendentes(data.requests).filter(r => r.tipo === "Cadastro"));
+    if (Array.isArray(data.requests)) {
+      const lista = db.comPendentes(data.requests).filter(r => r.tipo === "Cadastro");
+      novidadesDosChamados(lista, baseVistos.current); // só registra o que já existe
+      setRequests(lista);
+    }
     if (Array.isArray(data.notifications)) setNotifications(data.notifications);
     if (data.templates && typeof data.templates === "object") setTemplates({ ...DEFAULT_TEMPLATES, ...data.templates });
     else db.saveTemplates(DEFAULT_TEMPLATES);
@@ -4140,19 +4224,26 @@ export default function App() {
     return true;
   };
 
-  // Portal interno: busca novidades a cada 45 s com a aba visível — mensagens que o
-  // fornecedor manda pelo chat (e cadastros novos) aparecem sem recarregar a página.
+  // Portal interno: busca novidades a cada 20 s — mensagens que o solicitante manda pelo chat
+  // (e cadastros novos) aparecem sem recarregar a página e, com os avisos na tela ligados,
+  // viram notificação do sistema mesmo com a aba em segundo plano. Sem os avisos, a busca
+  // pausa com a aba escondida. (Em aba escondida o navegador pode espaçar a busca para ~1 min.)
   useEffect(() => {
     if (!currentUser) return;
     const t = setInterval(async () => {
-      if (document.hidden) return;
+      if (document.hidden && !avisoTelaAtivo) return;
       const data = await db.bootstrap();
       if (!data) return;
-      if (Array.isArray(data.requests)) setRequests(db.comPendentes(data.requests).filter(r => r.tipo === "Cadastro"));
+      if (Array.isArray(data.requests)) {
+        const lista = db.comPendentes(data.requests).filter(r => r.tipo === "Cadastro");
+        const novidades = novidadesDosChamados(lista, baseVistos.current);
+        setRequests(lista);
+        avisarNaTela.current(novidades);
+      }
       if (Array.isArray(data.notifications)) setNotifications(data.notifications);
-    }, 45000);
+    }, 20000);
     return () => clearInterval(t);
-  }, [currentUser]);
+  }, [currentUser, avisoTelaAtivo]);
 
   // Sessão da equipe expirou com a tela aberta: login por cima da tela; depois regrava o pendente.
   const [sessaoExpirada, setSessaoExpirada] = useState(false);
@@ -4202,6 +4293,31 @@ export default function App() {
 
   const toast = (m) => { setToastMsg(m); setTimeout(() => setToastMsg(null), 2600); };
   const nav = (v, id = null) => { setView(v); if (id) setSelId(id); setNotifOpen(false); };
+  // Aviso de novidade: com a tela à vista só um aviso rápido; com o navegador em segundo plano,
+  // notificação do sistema (clicar abre o chamado). Mais de 3 de uma vez viram um resumo.
+  avisarNaTela.current = (novidades) => {
+    if (!novidades.length || !avisoTelaAtivo) return;
+    if (!document.hidden && document.hasFocus()) { toast(novidades.length === 1 ? novidades[0].titulo : `${novidades.length} novidades nos cadastros`); return; }
+    if (novidades.length > 3) {
+      mostrarAvisoTela({ titulo: `${novidades.length} novidades nos cadastros`, corpo: novidades.slice(0, 3).map(n => n.titulo).join("\n"), tag: "gcf-resumo", aoClicar: () => nav("lista-cad") });
+      return;
+    }
+    novidades.forEach(n => mostrarAvisoTela({ titulo: n.titulo, corpo: n.corpo, tag: n.tag, aoClicar: () => nav("detalhe", n.id) }));
+  };
+  const ativarAvisoTela = async () => {
+    if (!avisoTelaSuportado()) { toast("Este navegador não mostra avisos na tela."); return; }
+    let perm = window.Notification.permission;
+    if (perm === "default") { try { perm = await window.Notification.requestPermission(); } catch (e) { perm = "denied"; } }
+    if (perm === "granted") {
+      definirAvisoTela(true); setAvisoTelaAtivo(true);
+      mostrarAvisoTela({ titulo: "Avisos na tela ativados", corpo: "Você será avisado de cadastros novos e de mensagens dos solicitantes.", tag: "gcf-teste" });
+    } else {
+      definirAvisoTela(false); setAvisoTelaAtivo(false);
+      toast(perm === "denied" ? "O navegador bloqueou os avisos. Libere no cadeado, ao lado do endereço do site." : "Permissão não concedida.");
+    }
+  };
+  const desativarAvisoTela = () => { definirAvisoTela(false); setAvisoTelaAtivo(false); toast("Avisos na tela desativados neste computador."); };
+  const testarAvisoTela = () => mostrarAvisoTela({ titulo: "Teste de aviso", corpo: "Assim aparece uma novidade nos cadastros.", tag: "gcf-teste", aoClicar: () => nav("lista-cad") });
   const selected = requests.find(r => r.id === selId);
 
   const onLogin = async (u) => {
@@ -4213,6 +4329,7 @@ export default function App() {
     await db.logout();
     setCurrentUser(null); setPublicView("form"); setView("dash");
     setRequests([]); setNotifications([]); setUsers([]);
+    baseVistos.current = { reqs: new Set(), msgs: new Set(), pronto: false };
   };
 
   const pushNotif = (n) => {
@@ -4407,7 +4524,7 @@ export default function App() {
   if (view === "detalhe") screen = <Detalhe r={selected} back={() => nav("lista-cad")} interno openModal={setModal} currentUser={currentUser} onSendMsg={sendChatMsg} onReopenRequest={reopenRequest} onEditMsg={editChatMsg} onDeleteMsg={deleteChatMsg} acervo={acervo} onLiberarDoc={liberarDoc} onCancelarEnvio={cancelarEnvio} toast={toast} onAbrirGoService={() => setGoserviceId(selected.id)} onMudarStatus={moverStatus} />;
   else if (view === "cliente") screen = <ClienteDetalhe nome={selId} requests={requests} users={users} nav={nav} />;
   else {
-    screen = { dash: <IntDash nav={nav} requests={requests} />, "lista-cad": <IntLista nav={nav} requests={requests} tipo="Cadastro" titulo="Solicitações de Cadastro" onMoverStatus={moverStatus} />, clientes: <Clientes requests={requests} users={users} nav={nav} />, acervo: (["ADMIN", "GESTOR"].includes(currentUser?.role) ? <AcervoDocs acervo={acervo} onAdd={addAcervoDoc} onUpdate={updateAcervoDoc} onRemove={removeAcervoDoc} toast={toast} /> : <IntDash nav={nav} requests={requests} />), usuarios: <Usuarios toast={toast} users={users} currentUser={currentUser} onAddUser={addUser} onUpdateUser={updateUser} onDeleteUser={removeUser} />, relatorios: <Relatorios toast={toast} requests={requests} />, config: <Config toast={toast} templates={templates} onSaveTemplates={saveTemplates} config={config} onSaveConfig={saveConfig} podeEditarRegras={["ADMIN", "GESTOR"].includes(currentUser?.role)} />, conta: <MinhaConta toast={toast} user={currentUser} /> }[view];
+    screen = { dash: <IntDash nav={nav} requests={requests} />, "lista-cad": <IntLista nav={nav} requests={requests} tipo="Cadastro" titulo="Solicitações de Cadastro" onMoverStatus={moverStatus} />, clientes: <Clientes requests={requests} users={users} nav={nav} />, acervo: (["ADMIN", "GESTOR"].includes(currentUser?.role) ? <AcervoDocs acervo={acervo} onAdd={addAcervoDoc} onUpdate={updateAcervoDoc} onRemove={removeAcervoDoc} toast={toast} /> : <IntDash nav={nav} requests={requests} />), usuarios: <Usuarios toast={toast} users={users} currentUser={currentUser} onAddUser={addUser} onUpdateUser={updateUser} onDeleteUser={removeUser} />, relatorios: <Relatorios toast={toast} requests={requests} />, config: <Config toast={toast} templates={templates} onSaveTemplates={saveTemplates} config={config} onSaveConfig={saveConfig} podeEditarRegras={["ADMIN", "GESTOR"].includes(currentUser?.role)} avisoTela={{ suportado: avisoTelaSuportado(), permissao: avisoTelaPermissao(), ligado: avisoTelaAtivo, ativar: ativarAvisoTela, desativar: desativarAvisoTela, testar: testarAvisoTela }} />, conta: <MinhaConta toast={toast} user={currentUser} /> }[view];
   }
 
   const visibleNotifs = notifications.filter(n => n.audience === "interno");
